@@ -13,8 +13,8 @@ const DEFAULT_OPENAI_IMAGE_OUTPUT_COMPRESSION = "85";
 const OPENAI_IMAGE_RETRY_COUNT = 1;
 const CLOUDFLARE_PRUNA_MODEL = "pruna/p-image-try-on";
 const DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_FORMAT = "jpg";
-const DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_QUALITY = "90";
-const DEFAULT_CLOUDFLARE_PRUNA_PRESERVE_INPUT_SIZE = "true";
+const DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_QUALITY = "85";
+const DEFAULT_CLOUDFLARE_PRUNA_PRESERVE_INPUT_SIZE = "false";
 const DEFAULT_CLOUDFLARE_PRUNA_TURBO = "false";
 const DEFAULT_CLOUDFLARE_AI_GATEWAY_ID = "default";
 const CLOUDFLARE_PRUNA_RETRY_COUNT = 1;
@@ -1472,28 +1472,12 @@ function encodeBase64(bytes: Uint8Array) {
   return btoa(binary);
 }
 
-function buildTryOnPrompt(request: TryOnGenerationRow) {
-  const details = [
-    `Product name: ${request.product_name}`,
-    `Category: ${request.product_category}`,
-    request.product_age_group ? `Age range: ${request.product_age_group}` : "",
-    request.product_weight_range
-      ? `Weight range: ${request.product_weight_range}`
-      : "",
-    request.product_description
-      ? `Product notes: ${request.product_description}`
-      : "",
-  ].filter(Boolean);
-
+function buildTryOnPrompt(_request: TryOnGenerationRow) {
   return [
-    "Create a respectful, child-safe virtual try-on preview for a children's clothing shop.",
-    "Use the first reference image as the customer's photo and preserve the child's face, body shape, pose, skin tone, hair, and background as much as possible.",
-    "Use the second reference image as the clothing product reference.",
-    "Show the child fully clothed wearing the referenced product. Keep the styling realistic, modest, and non-sexualized.",
-    "Do not make the child look older or younger. Do not add nudity, underwear-only styling, lingerie styling, or revealing poses.",
-    "Make the clothing fit naturally while preserving the product's key color, pattern, silhouette, and visible details.",
-    "Return one photorealistic final image suitable for private admin review.",
-    details.join("\n"),
+    "Create a realistic virtual try-on image.",
+    "Use the first reference image as the person reference and the second reference image as the garment reference.",
+    "Dress the person in the referenced garment. Preserve the person's identity, face, body proportions, pose, skin tone, hair, and background.",
+    "Preserve the garment's color, pattern, shape, fit, and visible details. Return one photorealistic image with the person fully clothed.",
   ].join("\n\n");
 }
 
