@@ -3,6 +3,12 @@ main = ".wrangler/functions-build/index.js"
 compatibility_date = "2026-06-09"
 keep_vars = true
 
+[placement]
+region = "aws:us-east-1"
+
+[ai]
+binding = "AI"
+
 [assets]
 directory = "./dist"
 binding = "ASSETS"
@@ -21,3 +27,10 @@ bucket_name = "product-images"
 [[r2_buckets]]
 binding = "TRY_ON_IMAGES"
 bucket_name = "try-on-images"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+persist = true
+
+

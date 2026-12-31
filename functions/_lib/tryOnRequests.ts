@@ -4,14 +4,54 @@ const MAX_TRY_ON_IMAGE_SIZE = 5 * 1024 * 1024;
 const TRY_ON_REQUEST_TTL_HOURS = 24;
 const DAILY_IP_REQUEST_LIMIT = 12;
 const DAILY_PHONE_REQUEST_LIMIT = 4;
+const DEFAULT_TRY_ON_AI_PROVIDER = "cloudflare-pruna";
+const DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-1";
+const DEFAULT_OPENAI_IMAGE_SIZE = "1024x1024";
+const DEFAULT_OPENAI_IMAGE_QUALITY = "low";
+const DEFAULT_OPENAI_IMAGE_OUTPUT_FORMAT = "jpeg";
+const DEFAULT_OPENAI_IMAGE_OUTPUT_COMPRESSION = "85";
+const OPENAI_IMAGE_RETRY_COUNT = 1;
+const CLOUDFLARE_PRUNA_MODEL = "pruna/p-image-try-on";
+const DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_FORMAT = "jpg";
+const DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_QUALITY = "85";
+const DEFAULT_CLOUDFLARE_PRUNA_PRESERVE_INPUT_SIZE = "false";
+const DEFAULT_CLOUDFLARE_PRUNA_TURBO = "false";
+const DEFAULT_CLOUDFLARE_AI_GATEWAY_ID = "default";
+const CLOUDFLARE_PRUNA_RETRY_COUNT = 1;
 const ALLOWED_IMAGE_TYPES = new Map([
   ["image/jpeg", "jpg"],
   ["image/png", "png"],
   ["image/webp", "webp"],
 ]);
 
+type CloudflareAiBinding = {
+  aiGatewayLogId?: string;
+  run: (
+    model: string,
+    input: Record<string, unknown>,
+    options?: Record<string, unknown>,
+  ) => Promise<unknown>;
+  gateway?: (id: string) => {
+    getLog?: (logId: string) => Promise<unknown>;
+  };
+};
+
 type TryOnEnv = ProductsEnv & {
+  AI?: CloudflareAiBinding;
+  PRODUCT_IMAGES: R2Bucket;
   TRY_ON_IMAGES: R2Bucket;
+  TRY_ON_AI_PROVIDER?: string;
+  OPENAI_API_KEY?: string;
+  OPENAI_IMAGE_MODEL?: string;
+  OPENAI_IMAGE_SIZE?: string;
+  OPENAI_IMAGE_QUALITY?: string;
+  OPENAI_IMAGE_OUTPUT_FORMAT?: string;
+  OPENAI_IMAGE_OUTPUT_COMPRESSION?: string;
+  CLOUDFLARE_PRUNA_OUTPUT_FORMAT?: string;
+  CLOUDFLARE_PRUNA_OUTPUT_QUALITY?: string;
+  CLOUDFLARE_PRUNA_PRESERVE_INPUT_SIZE?: string;
+  CLOUDFLARE_PRUNA_TURBO?: string;
+  CLOUDFLARE_AI_GATEWAY_ID?: string;
   TURNSTILE_SECRET_KEY?: string;
 };
 
@@ -47,6 +87,64 @@ type ExpiredTryOnImageRow = {
   input_image_key: string | null;
   result_image_key: string | null;
 };
+
+type TryOnGenerationRow = {
+  id: string;
+  product_id: string;
+  product_name: string;
+  product_description: string | null;
+  product_category: string;
+  product_age_group: string | null;
+  product_weight_range: string | null;
+  input_image_key: string | null;
+  result_image_key: string | null;
+  admin_note: string | null;
+};
+
+type ProductImageReferenceRow = {
+  object_key: string;
+};
+
+type OpenAIImageResponse = {
+  data?: Array<{
+    b64_json?: string;
+    url?: string;
+  }>;
+  error?: {
+    message?: string;
+    type?: string;
+  };
+};
+
+type CloudflarePrunaTryOnResponse = {
+  state?: string;
+  result?: {
+    image?: string;
+  };
+  image?: string;
+  errors?: Array<{
+    message?: string;
+  }>;
+  error?: {
+    message?: string;
+  } | string;
+  success?: boolean;
+};
+
+type TryOnImageFile = File & {
+  size: number;
+};
+
+type GeneratedTryOnImage = {
+  bytes: Uint8Array;
+  contentType: string;
+  extension: string;
+  format: string;
+  model: string;
+  provider: TryOnAiProvider;
+};
+
+type TryOnAiProvider = "cloudflare-pruna" | "openai";
 
 export type TryOnRequestsEnv = TryOnEnv;
 
@@ -331,6 +429,161 @@ export async function uploadTryOnRequestResultImage(
   return updatedRequest;
 }
 
+export async function generateTryOnRequestResultImage(
+  env: TryOnRequestsEnv,
+  requestId: string,
+) {
+  const provider = getTryOnAiProvider(env);
+
+  if (provider === "openai" && !env.OPENAI_API_KEY) {
+    throw new TryOnRequestError(
+      "Chưa cấu hình OPENAI_API_KEY cho Worker.",
+      400,
+    );
+  }
+
+  if (provider === "cloudflare-pruna" && !env.AI) {
+    throw new TryOnRequestError(
+      "Chưa cấu hình Workers AI binding AI cho Worker.",
+      400,
+    );
+  }
+
+  const request = await getTryOnGenerationRow(env.DB, requestId);
+
+  if (!request) {
+    throw new TryOnRequestError("Không tìm thấy yêu cầu thử đồ.", 404);
+  }
+
+  if (!request.input_image_key) {
+    throw new TryOnRequestError(
+      "Yêu cầu này không còn ảnh khách để tạo AI.",
+      400,
+    );
+  }
+
+  const productImageKey = await getPrimaryProductImageKey(
+    env.DB,
+    request.product_id,
+  );
+
+  if (!productImageKey) {
+    throw new TryOnRequestError(
+      "Sản phẩm chưa có ảnh tham chiếu để tạo AI.",
+      400,
+    );
+  }
+
+  const processingNote = resetAiGenerationNote(request.admin_note);
+  const finalNoteBase = removeAiGenerationProgressNote(processingNote);
+
+  await setTryOnRequestProcessing(env.DB, requestId, processingNote);
+
+  try {
+    const [customerImage, productImage] = await Promise.all([
+      getR2ImageFile(
+        env.TRY_ON_IMAGES,
+        request.input_image_key,
+        "customer-reference",
+      ),
+      getR2ImageFile(env.PRODUCT_IMAGES, productImageKey, "product-reference"),
+    ]);
+    const prompt = buildTryOnPrompt(request);
+    const generatedImage =
+      provider === "cloudflare-pruna"
+        ? await requestCloudflarePrunaTryOnWithRetry(
+            env,
+            requestId,
+            prompt,
+            customerImage,
+            productImage,
+          )
+        : await requestOpenAIImageEditWithRetry(
+            env,
+            requestId,
+            prompt,
+            customerImage,
+            productImage,
+          );
+    const objectKey =
+      `try-on-requests/${requestId}/result-ai-${Date.now()}.` +
+      generatedImage.extension;
+
+    await env.TRY_ON_IMAGES.put(objectKey, generatedImage.bytes, {
+      httpMetadata: {
+        contentType: generatedImage.contentType,
+        cacheControl: "private, max-age=0, no-store",
+      },
+      customMetadata: {
+        productId: request.product_id,
+        requestId,
+        role: "ai-result",
+        provider: generatedImage.provider,
+        model: generatedImage.model,
+        outputFormat: generatedImage.format,
+      },
+    });
+
+    const nextNote = appendAdminNote(
+      finalNoteBase,
+      `AI đã tạo ảnh kết quả bằng ${generatedImage.model}.`,
+    );
+    const result = await env.DB.prepare(
+      `UPDATE try_on_requests
+       SET result_image_key = ?,
+           status = 'completed',
+           admin_note = ?,
+           processed_at = datetime('now'),
+           expires_at = datetime('now', ?)
+       WHERE id = ?`,
+    )
+      .bind(objectKey, nextNote, `+${TRY_ON_REQUEST_TTL_HOURS} hours`, requestId)
+      .run();
+
+    if (!result.meta.changes) {
+      await env.TRY_ON_IMAGES.delete(objectKey);
+      throw new TryOnRequestError("Không tìm thấy yêu cầu thử đồ.", 404);
+    }
+
+    if (
+      request.result_image_key &&
+      request.result_image_key !== objectKey
+    ) {
+      await env.TRY_ON_IMAGES.delete(request.result_image_key);
+    }
+
+    const updatedRequest = await getTryOnRequest(env.DB, requestId);
+
+    if (!updatedRequest) {
+      throw new TryOnRequestError("Không tìm thấy yêu cầu thử đồ.", 404);
+    }
+
+    return updatedRequest;
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Không thể tạo ảnh AI.";
+    await markTryOnRequestFailed(
+      env.DB,
+      requestId,
+      appendAdminNote(finalNoteBase, `AI lỗi: ${message}`),
+    );
+
+    if (error instanceof TryOnRequestError) {
+      throw error;
+    }
+
+    if (error instanceof OpenAIImageEditError) {
+      throw new TryOnRequestError(message, error.status);
+    }
+
+    if (error instanceof CloudflarePrunaTryOnError) {
+      throw new TryOnRequestError(message, error.status);
+    }
+
+    throw new TryOnRequestError(message, 502);
+  }
+}
+
 export async function getTryOnRequestInputImage(
   env: TryOnRequestsEnv,
   requestId: string,
@@ -417,6 +670,877 @@ function validateTryOnImage(file: File) {
   if (file.size === 0 || file.size > MAX_TRY_ON_IMAGE_SIZE) {
     throw new TryOnRequestError("Ảnh thử đồ phải nhỏ hơn hoặc bằng 5 MB.", 400);
   }
+}
+
+async function getTryOnGenerationRow(db: D1Database, requestId: string) {
+  return db
+    .prepare(
+      `SELECT
+        request.id,
+        request.product_id,
+        request.input_image_key,
+        request.result_image_key,
+        request.admin_note,
+        product.name AS product_name,
+        product.description AS product_description,
+        product.category AS product_category,
+        product.age_group AS product_age_group,
+        product.weight_range AS product_weight_range
+       FROM try_on_requests request
+       INNER JOIN products product ON product.id = request.product_id
+       WHERE request.id = ?
+       LIMIT 1`,
+    )
+    .bind(requestId)
+    .first<TryOnGenerationRow>();
+}
+
+async function getPrimaryProductImageKey(db: D1Database, productId: string) {
+  const image = await db
+    .prepare(
+      `SELECT object_key
+       FROM product_images
+       WHERE product_id = ?
+       ORDER BY is_primary DESC, sort_order, created_at
+       LIMIT 1`,
+    )
+    .bind(productId)
+    .first<ProductImageReferenceRow>();
+
+  return image?.object_key || "";
+}
+
+async function setTryOnRequestProcessing(
+  db: D1Database,
+  requestId: string,
+  adminNote: string,
+) {
+  await db
+    .prepare(
+      `UPDATE try_on_requests
+       SET status = 'processing',
+           admin_note = ?,
+           processed_at = NULL
+       WHERE id = ?`,
+    )
+    .bind(adminNote, requestId)
+    .run();
+}
+
+async function markTryOnRequestFailed(
+  db: D1Database,
+  requestId: string,
+  adminNote: string,
+) {
+  await db
+    .prepare(
+      `UPDATE try_on_requests
+       SET status = 'failed',
+           admin_note = ?,
+           processed_at = datetime('now')
+       WHERE id = ?`,
+    )
+    .bind(adminNote, requestId)
+    .run();
+}
+
+async function getR2ImageFile(
+  bucket: R2Bucket,
+  objectKey: string,
+  filenamePrefix: string,
+) {
+  const object = await bucket.get(objectKey);
+
+  if (!object) {
+    throw new TryOnRequestError("Không tìm thấy ảnh tham chiếu.", 404);
+  }
+
+  const contentType =
+    object.httpMetadata?.contentType || inferImageContentType(objectKey);
+  const extension = ALLOWED_IMAGE_TYPES.get(contentType) || "png";
+  const arrayBuffer = await object.arrayBuffer();
+
+  return new File([arrayBuffer], `${filenamePrefix}.${extension}`, {
+    type: contentType,
+  });
+}
+
+async function requestCloudflarePrunaTryOn(
+  env: TryOnRequestsEnv,
+  requestId: string,
+  attempt: number,
+  prompt: string,
+  customerImage: TryOnImageFile,
+  productImage: TryOnImageFile,
+): Promise<GeneratedTryOnImage> {
+  const startedAt = Date.now();
+  const outputFormat = getCloudflarePrunaOutputFormat(env);
+  const outputQuality = getCloudflarePrunaOutputQuality(env);
+  const gatewayId = getCloudflareAiGatewayId(env);
+  const preserveInputSize = getCloudflarePrunaBoolean(
+    env.CLOUDFLARE_PRUNA_PRESERVE_INPUT_SIZE,
+    DEFAULT_CLOUDFLARE_PRUNA_PRESERVE_INPUT_SIZE,
+  );
+  const turbo = getCloudflarePrunaBoolean(
+    env.CLOUDFLARE_PRUNA_TURBO,
+    DEFAULT_CLOUDFLARE_PRUNA_TURBO,
+  );
+  let aiGatewayLogId = "";
+
+  try {
+    if (!env.AI) {
+      throw new CloudflarePrunaTryOnError(
+        "Chưa cấu hình Workers AI binding AI cho Worker.",
+        400,
+      );
+    }
+
+    const [personImageDataUri, garmentImageDataUri] = await Promise.all([
+      toImageDataUri(customerImage),
+      toImageDataUri(productImage),
+    ]);
+    // Start with the model's two required inputs only. Optional fields have
+    // produced the same opaque HTTP 400 through AI Gateway, so keep this
+    // request shape minimal until the provider accepts the base inputs.
+    const payload = (await env.AI.run(
+      CLOUDFLARE_PRUNA_MODEL,
+      {
+        person_image: personImageDataUri,
+        garment_images: [garmentImageDataUri],
+      },
+      {
+        gateway: {
+          id: gatewayId,
+          collectLog: true,
+          metadata: {
+            requestId,
+            provider: "cloudflare-pruna",
+          },
+        },
+      },
+    )) as CloudflarePrunaTryOnResponse;
+    aiGatewayLogId = env.AI.aiGatewayLogId || "";
+    const errorMessage = getCloudflarePrunaErrorMessage(payload);
+
+    console.info(
+      "[try-on-ai]",
+      JSON.stringify({
+        event: "cloudflare_pruna_try_on_response",
+        requestId,
+        attempt,
+        state: payload.state,
+        success: payload.success,
+        durationMs: Date.now() - startedAt,
+        model: CLOUDFLARE_PRUNA_MODEL,
+        gatewayId,
+        outputFormat,
+        outputQuality,
+        preserveInputSize,
+        turbo,
+        customerImageBytes: customerImage.size,
+        productImageBytes: productImage.size,
+        errorMessage,
+      }),
+    );
+
+    if (errorMessage) {
+      throw new CloudflarePrunaTryOnError(errorMessage, 502);
+    }
+
+    if (payload.state && payload.state.toLowerCase() !== "completed") {
+      throw new CloudflarePrunaTryOnError(
+        `Cloudflare Pruna chưa hoàn tất xử lý: ${payload.state}.`,
+        502,
+      );
+    }
+
+    const imageUrl = payload.result?.image || payload.image || "";
+
+    if (!imageUrl) {
+      throw new CloudflarePrunaTryOnError(
+        "Cloudflare Pruna không trả về URL ảnh kết quả.",
+        502,
+      );
+    }
+
+    const imageResponse = await fetch(imageUrl);
+
+    if (!imageResponse.ok) {
+      throw new CloudflarePrunaTryOnError(
+        `Không tải được ảnh kết quả Pruna (${imageResponse.status}).`,
+        imageResponse.status,
+      );
+    }
+
+    const contentType = normalizeGeneratedImageContentType(
+      imageResponse.headers.get("content-type") || "",
+      outputFormat,
+    );
+    const bytes = new Uint8Array(await imageResponse.arrayBuffer());
+
+    if (bytes.byteLength === 0) {
+      throw new CloudflarePrunaTryOnError(
+        "Cloudflare Pruna trả về ảnh kết quả rỗng.",
+        502,
+      );
+    }
+
+    return {
+      bytes,
+      contentType,
+      extension: getGeneratedImageExtension(outputFormat),
+      format: outputFormat,
+      model: CLOUDFLARE_PRUNA_MODEL,
+      provider: "cloudflare-pruna",
+    };
+  } catch (error) {
+    aiGatewayLogId = aiGatewayLogId || env.AI?.aiGatewayLogId || "";
+    const normalizedError = normalizeCloudflarePrunaTryOnError(error, gatewayId);
+    const gatewayReason = await getCloudflareGatewayReason(
+      env,
+      gatewayId,
+      aiGatewayLogId,
+    );
+    const errorWithGatewayReason = appendGatewayReason(
+      normalizedError,
+      gatewayReason,
+    );
+
+    console.warn(
+      "[try-on-ai]",
+      JSON.stringify({
+        event: "cloudflare_pruna_try_on_error",
+        requestId,
+        attempt,
+        durationMs: Date.now() - startedAt,
+        model: CLOUDFLARE_PRUNA_MODEL,
+        gatewayId,
+        outputFormat,
+        outputQuality,
+        preserveInputSize,
+        turbo,
+        customerImageBytes: customerImage.size,
+        productImageBytes: productImage.size,
+        errorName:
+          normalizedError instanceof Error
+            ? normalizedError.name
+            : "UnknownError",
+        errorMessage:
+          errorWithGatewayReason instanceof Error
+            ? errorWithGatewayReason.message
+            : "Unknown Cloudflare Pruna error",
+        aiGatewayLogId: aiGatewayLogId || undefined,
+        gatewayReason,
+        cloudflareStatus:
+          normalizedError instanceof CloudflarePrunaTryOnError
+            ? normalizedError.status
+            : undefined,
+      }),
+    );
+    throw errorWithGatewayReason;
+  }
+}
+
+async function getCloudflareGatewayReason(
+  env: TryOnRequestsEnv,
+  gatewayId: string,
+  logId: string,
+) {
+  if (!logId || !env.AI?.gateway) {
+    return "";
+  }
+
+  try {
+    const log = await env.AI.gateway(gatewayId).getLog?.(logId);
+    if (!log) {
+      return "";
+    }
+
+    const candidate = findGatewayErrorText(log);
+    return candidate ? candidate.slice(0, 1200) : "";
+  } catch (error) {
+    console.warn(
+      "[try-on-ai]",
+      JSON.stringify({
+        event: "cloudflare_pruna_gateway_log_error",
+        logId,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return "";
+  }
+}
+
+function findGatewayErrorText(value: unknown): string {
+  if (!value || typeof value !== "object") {
+    return "";
+  }
+
+  const record = value as Record<string, unknown>;
+  const preferredKeys = ["error", "message", "errorMessage", "response"];
+  for (const key of preferredKeys) {
+    const child = record[key];
+    if (typeof child === "string" && child.trim()) {
+      return child.trim();
+    }
+    if (child && typeof child === "object") {
+      const nested = findGatewayErrorText(child);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+
+  for (const child of Object.values(record)) {
+    if (child && typeof child === "object") {
+      const nested = findGatewayErrorText(child);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+
+  return "";
+}
+
+function appendGatewayReason(error: Error, gatewayReason: string) {
+  if (!gatewayReason || error.message.includes(gatewayReason)) {
+    return error;
+  }
+
+  if (error instanceof CloudflarePrunaTryOnError) {
+    return new CloudflarePrunaTryOnError(
+      `${error.message} Chi tiết AI Gateway: ${gatewayReason}`,
+      error.status,
+    );
+  }
+
+  error.message = `${error.message} Chi tiết AI Gateway: ${gatewayReason}`;
+  return error;
+}
+
+async function requestCloudflarePrunaTryOnWithRetry(
+  env: TryOnRequestsEnv,
+  requestId: string,
+  prompt: string,
+  customerImage: TryOnImageFile,
+  productImage: TryOnImageFile,
+): Promise<GeneratedTryOnImage> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= CLOUDFLARE_PRUNA_RETRY_COUNT; attempt += 1) {
+    try {
+      return await requestCloudflarePrunaTryOn(
+        env,
+        requestId,
+        attempt + 1,
+        prompt,
+        customerImage,
+        productImage,
+      );
+    } catch (error) {
+      lastError = error;
+
+      if (
+        !shouldRetryCloudflarePrunaTryOnError(error) ||
+        attempt >= CLOUDFLARE_PRUNA_RETRY_COUNT
+      ) {
+        break;
+      }
+
+      await delay(900 * (attempt + 1));
+    }
+  }
+
+  throw lastError;
+}
+
+async function requestOpenAIImageEdit(
+  env: TryOnRequestsEnv,
+  requestId: string,
+  attempt: number,
+  prompt: string,
+  customerImage: TryOnImageFile,
+  productImage: TryOnImageFile,
+): Promise<GeneratedTryOnImage> {
+  const startedAt = Date.now();
+  const model = getOpenAIImageModel(env);
+  const size = env.OPENAI_IMAGE_SIZE || DEFAULT_OPENAI_IMAGE_SIZE;
+  const quality = env.OPENAI_IMAGE_QUALITY || DEFAULT_OPENAI_IMAGE_QUALITY;
+  const outputFormat = getOpenAIImageOutputFormat(env);
+  const outputCompression = getOpenAIImageOutputCompression(env, outputFormat);
+  const body = new FormData();
+  body.append("model", model);
+  body.append("prompt", prompt);
+  body.append("image[]", customerImage);
+  body.append("image[]", productImage);
+  body.append("n", "1");
+  body.append("size", size);
+  body.append("quality", quality);
+  body.append("output_format", outputFormat);
+
+  if (outputCompression) {
+    body.append("output_compression", outputCompression);
+  }
+
+  try {
+    const response = await fetch("https://api.openai.com/v1/images/edits", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+      },
+      body,
+    });
+    const requestIdHeader = response.headers.get("x-request-id") || "";
+    const payload = (await response.json()) as OpenAIImageResponse;
+
+    console.info(
+      "[try-on-ai]",
+      JSON.stringify({
+        event: "openai_image_edit_response",
+        requestId,
+        attempt,
+        status: response.status,
+        openaiRequestId: requestIdHeader,
+        durationMs: Date.now() - startedAt,
+        model,
+        size,
+        quality,
+        outputFormat,
+        outputCompression,
+        customerImageBytes: customerImage.size,
+        productImageBytes: productImage.size,
+      }),
+    );
+
+    if (!response.ok) {
+      throw new OpenAIImageEditError(
+        payload.error?.message || "OpenAI không tạo được ảnh thử đồ.",
+        response.status,
+        requestIdHeader,
+      );
+    }
+
+    const imageBase64 = payload.data?.[0]?.b64_json;
+
+    if (!imageBase64) {
+      throw new Error("OpenAI không trả về ảnh kết quả.");
+    }
+
+    return {
+      bytes: decodeBase64ToBytes(imageBase64),
+      contentType: getGeneratedImageContentType(outputFormat),
+      extension: getGeneratedImageExtension(outputFormat),
+      format: outputFormat,
+      model,
+      provider: "openai",
+    };
+  } catch (error) {
+    console.warn(
+      "[try-on-ai]",
+      JSON.stringify({
+        event: "openai_image_edit_error",
+        requestId,
+        attempt,
+        durationMs: Date.now() - startedAt,
+        model,
+        size,
+        quality,
+        outputFormat,
+        outputCompression,
+        customerImageBytes: customerImage.size,
+        productImageBytes: productImage.size,
+        errorName: error instanceof Error ? error.name : "UnknownError",
+        errorMessage:
+          error instanceof Error ? error.message : "Unknown OpenAI error",
+        openaiStatus:
+          error instanceof OpenAIImageEditError ? error.status : undefined,
+        openaiRequestId:
+          error instanceof OpenAIImageEditError
+            ? error.openaiRequestId
+            : undefined,
+      }),
+    );
+    throw error;
+  }
+}
+
+async function requestOpenAIImageEditWithRetry(
+  env: TryOnRequestsEnv,
+  requestId: string,
+  prompt: string,
+  customerImage: TryOnImageFile,
+  productImage: TryOnImageFile,
+): Promise<GeneratedTryOnImage> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= OPENAI_IMAGE_RETRY_COUNT; attempt += 1) {
+    try {
+      return await requestOpenAIImageEdit(
+        env,
+        requestId,
+        attempt + 1,
+        prompt,
+        customerImage,
+        productImage,
+      );
+    } catch (error) {
+      lastError = error;
+
+      if (
+        !shouldRetryOpenAIImageError(error) ||
+        attempt >= OPENAI_IMAGE_RETRY_COUNT
+      ) {
+        break;
+      }
+
+      await delay(900 * (attempt + 1));
+    }
+  }
+
+  throw lastError;
+}
+
+function shouldRetryOpenAIImageError(error: unknown) {
+  if (error instanceof OpenAIImageEditError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+
+  return (
+    message.includes("network connection lost") ||
+    message.includes("network") ||
+    message.includes("timed out") ||
+    message.includes("timeout")
+  );
+}
+
+function shouldRetryCloudflarePrunaTryOnError(error: unknown) {
+  if (error instanceof CloudflarePrunaTryOnError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+
+  return (
+    message.includes("network connection lost") ||
+    message.includes("network") ||
+    message.includes("timed out") ||
+    message.includes("timeout")
+  );
+}
+
+function getTryOnAiProvider(env: TryOnRequestsEnv): TryOnAiProvider {
+  const provider = (
+    env.TRY_ON_AI_PROVIDER || DEFAULT_TRY_ON_AI_PROVIDER
+  )
+    .trim()
+    .toLowerCase();
+
+  if (provider === "cloudflare-pruna" || provider === "pruna") {
+    return "cloudflare-pruna";
+  }
+
+  if (provider === "openai") {
+    return "openai";
+  }
+
+  throw new TryOnRequestError(
+    "TRY_ON_AI_PROVIDER phải là cloudflare-pruna hoặc openai.",
+    400,
+  );
+}
+
+function getOpenAIImageModel(env: TryOnRequestsEnv) {
+  return env.OPENAI_IMAGE_MODEL || DEFAULT_OPENAI_IMAGE_MODEL;
+}
+
+function getCloudflarePrunaOutputFormat(env: TryOnRequestsEnv) {
+  const outputFormat = (
+    env.CLOUDFLARE_PRUNA_OUTPUT_FORMAT ||
+    DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_FORMAT
+  )
+    .trim()
+    .toLowerCase();
+
+  if (outputFormat === "jpeg") {
+    return "jpg";
+  }
+
+  if (
+    outputFormat === "jpg" ||
+    outputFormat === "png" ||
+    outputFormat === "webp"
+  ) {
+    return outputFormat;
+  }
+
+  return DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_FORMAT;
+}
+
+function getCloudflarePrunaOutputQuality(env: TryOnRequestsEnv) {
+  const quality = Number(
+    env.CLOUDFLARE_PRUNA_OUTPUT_QUALITY ||
+      DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_QUALITY,
+  );
+
+  if (Number.isInteger(quality) && quality >= 0 && quality <= 100) {
+    return quality;
+  }
+
+  return Number(DEFAULT_CLOUDFLARE_PRUNA_OUTPUT_QUALITY);
+}
+
+function getCloudflarePrunaBoolean(value: string | undefined, fallback: string) {
+  const normalized = (value || fallback).trim().toLowerCase();
+
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+function getCloudflareAiGatewayId(env: TryOnRequestsEnv) {
+  return (
+    (env.CLOUDFLARE_AI_GATEWAY_ID || "").trim() ||
+    DEFAULT_CLOUDFLARE_AI_GATEWAY_ID
+  );
+}
+
+function getOpenAIImageOutputFormat(env: TryOnRequestsEnv) {
+  const outputFormat = (
+    env.OPENAI_IMAGE_OUTPUT_FORMAT || DEFAULT_OPENAI_IMAGE_OUTPUT_FORMAT
+  )
+    .trim()
+    .toLowerCase();
+
+  if (
+    outputFormat === "jpeg" ||
+    outputFormat === "png" ||
+    outputFormat === "webp"
+  ) {
+    return outputFormat;
+  }
+
+  return DEFAULT_OPENAI_IMAGE_OUTPUT_FORMAT;
+}
+
+function getOpenAIImageOutputCompression(
+  env: TryOnRequestsEnv,
+  outputFormat: string,
+) {
+  if (outputFormat === "png") {
+    return "";
+  }
+
+  const rawValue =
+    env.OPENAI_IMAGE_OUTPUT_COMPRESSION ||
+    DEFAULT_OPENAI_IMAGE_OUTPUT_COMPRESSION;
+  const compression = Number(rawValue);
+
+  if (Number.isInteger(compression) && compression >= 0 && compression <= 100) {
+    return String(compression);
+  }
+
+  return DEFAULT_OPENAI_IMAGE_OUTPUT_COMPRESSION;
+}
+
+function normalizeGeneratedImageContentType(
+  contentType: string,
+  outputFormat: string,
+) {
+  const normalizedContentType = contentType.split(";")[0].trim().toLowerCase();
+
+  if (ALLOWED_IMAGE_TYPES.has(normalizedContentType)) {
+    return normalizedContentType;
+  }
+
+  return getGeneratedImageContentType(outputFormat);
+}
+
+function getGeneratedImageContentType(outputFormat: string) {
+  if (outputFormat === "webp") {
+    return "image/webp";
+  }
+
+  if (outputFormat === "png") {
+    return "image/png";
+  }
+
+  return "image/jpeg";
+}
+
+function getGeneratedImageExtension(outputFormat: string) {
+  if (outputFormat === "webp") {
+    return "webp";
+  }
+
+  if (outputFormat === "png") {
+    return "png";
+  }
+
+  return "jpg";
+}
+
+class OpenAIImageEditError extends Error {
+  status: number;
+  openaiRequestId: string;
+
+  constructor(message: string, status: number, openaiRequestId: string) {
+    super(message);
+    this.name = "OpenAIImageEditError";
+    this.status = status;
+    this.openaiRequestId = openaiRequestId;
+  }
+}
+
+class CloudflarePrunaTryOnError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "CloudflarePrunaTryOnError";
+    this.status = status;
+  }
+}
+
+function normalizeCloudflarePrunaTryOnError(
+  error: unknown,
+  gatewayId: string,
+) {
+  if (error instanceof CloudflarePrunaTryOnError) {
+    return error;
+  }
+
+  const message =
+    error instanceof Error
+      ? error.message
+      : "Unknown Cloudflare Pruna error";
+
+  if (isCloudflareInvalidCredentialsError(message)) {
+    return new CloudflarePrunaTryOnError(
+      [
+        "Cloudflare AI Gateway chưa xác thực được model third-party.",
+        `Hãy kiểm tra gateway '${gatewayId}' và nạp Unified Billing credits trong Cloudflare AI Gateway.`,
+        `Lỗi gốc: ${message}`,
+      ].join(" "),
+      401,
+    );
+  }
+
+  return error;
+}
+
+function isCloudflareInvalidCredentialsError(message: string) {
+  const normalizedMessage = message.toLowerCase();
+
+  return (
+    normalizedMessage.includes("invalid user credentials") ||
+    normalizedMessage.includes("2021:")
+  );
+}
+
+function getCloudflarePrunaErrorMessage(payload: CloudflarePrunaTryOnResponse) {
+  if (payload.success === false) {
+    return (
+      payload.errors?.map((error) => error.message).filter(Boolean).join("; ") ||
+      "Cloudflare Pruna không tạo được ảnh thử đồ."
+    );
+  }
+
+  if (typeof payload.error === "string") {
+    return payload.error;
+  }
+
+  if (payload.error?.message) {
+    return payload.error.message;
+  }
+
+  return "";
+}
+
+async function toImageDataUri(image: TryOnImageFile) {
+  const bytes = new Uint8Array(await image.arrayBuffer());
+
+  return `data:${image.type};base64,${encodeBase64(bytes)}`;
+}
+
+function encodeBase64(bytes: Uint8Array) {
+  let binary = "";
+  const chunkSize = 0x8000;
+
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+
+  return btoa(binary);
+}
+
+function buildTryOnPrompt(_request: TryOnGenerationRow) {
+  return [
+    "Create a realistic virtual try-on image.",
+    "Use the first reference image as the person reference and the second reference image as the garment reference.",
+    "Dress the person in the referenced garment. Preserve the person's identity, face, body proportions, pose, skin tone, hair, and background.",
+    "Preserve the garment's color, pattern, shape, fit, and visible details. Return one photorealistic image with the person fully clothed.",
+  ].join("\n\n");
+}
+
+function appendAdminNote(existingNote: string | null, note: string) {
+  const nextNote = [existingNote || "", note]
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+
+  return nextNote.slice(-500);
+}
+
+function removeAiGenerationProgressNote(existingNote: string | null) {
+  return (existingNote || "")
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line &&
+        !line.startsWith("AI lỗi:") &&
+        line !== "AI đang tạo ảnh." &&
+        !line.startsWith("AI đã tạo ảnh kết quả bằng "),
+    )
+    .join("\n");
+}
+
+function resetAiGenerationNote(existingNote: string | null) {
+  const preservedNote = removeAiGenerationProgressNote(existingNote);
+
+  return appendAdminNote(preservedNote || null, "AI đang tạo ảnh.");
+}
+
+function inferImageContentType(objectKey: string) {
+  const extension = objectKey.split(".").pop()?.toLowerCase();
+
+  if (extension === "jpg" || extension === "jpeg") {
+    return "image/jpeg";
+  }
+
+  if (extension === "webp") {
+    return "image/webp";
+  }
+
+  return "image/png";
+}
+
+function decodeBase64ToBytes(value: string) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+
+  return bytes;
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 async function verifyTurnstileIfConfigured(
