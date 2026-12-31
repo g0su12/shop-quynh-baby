@@ -25,11 +25,15 @@ const ALLOWED_IMAGE_TYPES = new Map([
 ]);
 
 type CloudflareAiBinding = {
+  aiGatewayLogId?: string;
   run: (
     model: string,
     input: Record<string, unknown>,
     options?: Record<string, unknown>,
   ) => Promise<unknown>;
+  gateway?: (id: string) => {
+    getLog?: (logId: string) => Promise<unknown>;
+  };
 };
 
 type TryOnEnv = ProductsEnv & {
@@ -781,6 +785,7 @@ async function requestCloudflarePrunaTryOn(
     env.CLOUDFLARE_PRUNA_TURBO,
     DEFAULT_CLOUDFLARE_PRUNA_TURBO,
   );
+  let aiGatewayLogId = "";
 
   try {
     if (!env.AI) {
@@ -812,6 +817,7 @@ async function requestCloudflarePrunaTryOn(
         },
       },
     })) as CloudflarePrunaTryOnResponse;
+    aiGatewayLogId = env.AI.aiGatewayLogId || "";
     const errorMessage = getCloudflarePrunaErrorMessage(payload);
 
     console.info(
@@ -886,7 +892,17 @@ async function requestCloudflarePrunaTryOn(
       provider: "cloudflare-pruna",
     };
   } catch (error) {
+    aiGatewayLogId = aiGatewayLogId || env.AI?.aiGatewayLogId || "";
     const normalizedError = normalizeCloudflarePrunaTryOnError(error, gatewayId);
+    const gatewayReason = await getCloudflareGatewayReason(
+      env,
+      gatewayId,
+      aiGatewayLogId,
+    );
+    const errorWithGatewayReason = appendGatewayReason(
+      normalizedError,
+      gatewayReason,
+    );
 
     console.warn(
       "[try-on-ai]",
@@ -908,17 +924,97 @@ async function requestCloudflarePrunaTryOn(
             ? normalizedError.name
             : "UnknownError",
         errorMessage:
-          normalizedError instanceof Error
-            ? normalizedError.message
+          errorWithGatewayReason instanceof Error
+            ? errorWithGatewayReason.message
             : "Unknown Cloudflare Pruna error",
+        aiGatewayLogId: aiGatewayLogId || undefined,
+        gatewayReason,
         cloudflareStatus:
           normalizedError instanceof CloudflarePrunaTryOnError
             ? normalizedError.status
             : undefined,
       }),
     );
-    throw normalizedError;
+    throw errorWithGatewayReason;
   }
+}
+
+async function getCloudflareGatewayReason(
+  env: TryOnRequestsEnv,
+  gatewayId: string,
+  logId: string,
+) {
+  if (!logId || !env.AI?.gateway) {
+    return "";
+  }
+
+  try {
+    const log = await env.AI.gateway(gatewayId).getLog?.(logId);
+    if (!log) {
+      return "";
+    }
+
+    const candidate = findGatewayErrorText(log);
+    return candidate ? candidate.slice(0, 1200) : "";
+  } catch (error) {
+    console.warn(
+      "[try-on-ai]",
+      JSON.stringify({
+        event: "cloudflare_pruna_gateway_log_error",
+        logId,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return "";
+  }
+}
+
+function findGatewayErrorText(value: unknown): string {
+  if (!value || typeof value !== "object") {
+    return "";
+  }
+
+  const record = value as Record<string, unknown>;
+  const preferredKeys = ["error", "message", "errorMessage", "response"];
+  for (const key of preferredKeys) {
+    const child = record[key];
+    if (typeof child === "string" && child.trim()) {
+      return child.trim();
+    }
+    if (child && typeof child === "object") {
+      const nested = findGatewayErrorText(child);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+
+  for (const child of Object.values(record)) {
+    if (child && typeof child === "object") {
+      const nested = findGatewayErrorText(child);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+
+  return "";
+}
+
+function appendGatewayReason(error: Error, gatewayReason: string) {
+  if (!gatewayReason || error.message.includes(gatewayReason)) {
+    return error;
+  }
+
+  if (error instanceof CloudflarePrunaTryOnError) {
+    return new CloudflarePrunaTryOnError(
+      `${error.message} Chi tiết AI Gateway: ${gatewayReason}`,
+      error.status,
+    );
+  }
+
+  error.message = `${error.message} Chi tiết AI Gateway: ${gatewayReason}`;
+  return error;
 }
 
 async function requestCloudflarePrunaTryOnWithRetry(
