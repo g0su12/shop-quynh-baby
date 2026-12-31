@@ -799,24 +799,26 @@ async function requestCloudflarePrunaTryOn(
       toImageDataUri(customerImage),
       toImageDataUri(productImage),
     ]);
-    const payload = (await env.AI.run(CLOUDFLARE_PRUNA_MODEL, {
-      person_image: personImageDataUri,
-      garment_images: [garmentImageDataUri],
-      output_format: outputFormat,
-      output_quality: outputQuality,
-      preserve_input_size: preserveInputSize,
-      prompt,
-      turbo,
-    }, {
-      gateway: {
-        id: gatewayId,
-        collectLog: true,
-        metadata: {
-          requestId,
-          provider: "cloudflare-pruna",
+    // Start with the model's two required inputs only. Optional fields have
+    // produced the same opaque HTTP 400 through AI Gateway, so keep this
+    // request shape minimal until the provider accepts the base inputs.
+    const payload = (await env.AI.run(
+      CLOUDFLARE_PRUNA_MODEL,
+      {
+        person_image: personImageDataUri,
+        garment_images: [garmentImageDataUri],
+      },
+      {
+        gateway: {
+          id: gatewayId,
+          collectLog: true,
+          metadata: {
+            requestId,
+            provider: "cloudflare-pruna",
+          },
         },
       },
-    })) as CloudflarePrunaTryOnResponse;
+    )) as CloudflarePrunaTryOnResponse;
     aiGatewayLogId = env.AI.aiGatewayLogId || "";
     const errorMessage = getCloudflarePrunaErrorMessage(payload);
 
